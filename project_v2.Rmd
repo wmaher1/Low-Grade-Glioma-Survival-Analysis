@@ -1,0 +1,417 @@
+---
+title: "Low Grade Glioma Survival Analysis"
+author: "Will Maher"
+date: "`r Sys.Date()`"
+output: word_document
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+# Fixing previous error in feature engineering
+
+Ultimately going to drop classification variable because of perfect
+separation
+
+```{r setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+
+clinical <- read_tsv("clinical.tsv")
+
+# primary site all brain
+# time defined as days from diagnosis to death for pt who experienced the 
+# event and days to last follow up for patients who were censored
+clinical_df00 <- clinical |> 
+    transmute(case_id = cases.case_id, 
+              event = ifelse(demographic.vital_status == "Dead", 1, 0), 
+              days_to_death = na_if(demographic.days_to_death, "'--"),
+              days_to_last_follow_up = na_if(diagnoses.days_to_last_follow_up,
+                                             "'--"),
+              ethnicity = demographic.ethnicity,
+              gender = demographic.gender,
+              race = demographic.race,
+              age = demographic.age_at_index,
+              grade = diagnoses.tumor_grade,
+              diagnosis = diagnoses.primary_diagnosis,
+              classification = diagnoses.classification_of_tumor,
+              prior_treatment = diagnoses.prior_treatment) |> 
+    mutate(days_to_death = as.numeric(days_to_death),
+           days_to_last_follow_up = as.numeric(days_to_last_follow_up),
+           time = ifelse(event == 1,
+                         days_to_death, 
+                         days_to_last_follow_up)) |> 
+    filter(!is.na(time), time > 0)
+
+clinical_df0 <- clinical_df00 |> 
+  dplyr::select(-days_to_death, -days_to_last_follow_up) |> 
+    distinct(case_id, .keep_all = TRUE)
+
+
+treatments_clean <- clinical |> 
+    transmute(case_id = cases.case_id,
+              treatment_type = treatments.treatment_type) |> 
+    mutate(treatment_group = case_when(
+        str_detect(treatment_type, "Chemotherapy") ~ "chemo",
+        str_detect(treatment_type, "Radiation") ~ "radiation",
+        str_detect(treatment_type, "Surgery") ~ "surgery",
+        str_detect(treatment_type, "Target|Immunotherapy") ~ "targeted_immuno",
+        TRUE ~ "other"
+        )
+    )
+
+treatment_summary <- treatments_clean |> 
+    group_by(case_id) |> 
+    summarise(
+        chemo = as.integer(any(treatment_group == "chemo")),
+        radiation = as.integer(any(treatment_group == "radiation")),
+        surgery = as.integer(any(treatment_group == "surgery")),
+        targeted_immuno = as.integer(any(treatment_group=="targeted_immuno"))
+    )
+
+
+clinical_df <- clinical_df0 |> 
+    left_join(treatment_summary, by = "case_id")
+
+clinical_df <- clinical_df |> 
+    mutate(grade = case_when(grade == "G2" ~ "G2",
+                                  grade == "G3" ~ "G3",
+                                  TRUE ~ "Unknown"),
+           grade = factor(grade))
+
+
+# adding and collapsing tumor classification into groups
+# primary, recurrent/metastatic, unknown
+clinical_df <- clinical_df |> 
+    mutate(classification = case_when(
+        classification == "primary" ~ "primary",
+        classification %in% c("recurrence", "metastasis", "Prior primary",
+                              "Synchronous primary") ~ "recurrent_metastatic",
+        TRUE ~ "Unknown"
+        ),
+        classification = factor(classification)
+    )
+
+
+clinical_df <- clinical_df |> 
+    mutate(across(where(is.character) & !c(case_id, age), as.factor),
+           age = as.numeric(age))
+
+
+# fixing perfect separation
+clinical_df <- clinical_df |>
+    mutate(
+        race2 = case_when(
+            race == "white" ~ "white",
+            race == "black or african american" ~ "black",
+            TRUE ~ "other"
+        ),
+        diagnosis2 = case_when(
+            diagnosis %in% c("Astrocytoma, anaplastic", 
+                           "Oligodendroglioma, anaplastic") ~ "anaplastic",
+            diagnosis %in% c("Astrocytoma, NOS",
+                             "Oligodendroglioma, NOS",
+                             "Mixed glioma") ~ "low_grade",
+            TRUE ~ "other"
+        )
+    ) 
+
+# removing from data frame because of perfect separation
+clinical_df <- clinical_df |>
+    select(-race, -diagnosis, -classification, radiation, targeted_immuno)
+
+# - targeted immuno all in one group
+# - radiation all 1
+
+sapply(clinical_df, anyNA) # no missing values
+```
+
+# KM Survival Curve
+
+```{r}
+library(survival)
+
+clinical_df <- clinical_df |> 
+    mutate(response = Surv(time, event))
+
+KMFit <- survfit(Surv(time, event) ~ 1, data = clinical_df)
+plot(KMFit, 
+     main = "Kaplan-Meier Survival Curve\nfor LGG",
+     xlab = "Time in Days",
+     ylab = "Survival Probability",
+     conf.int = FALSE)
+```
+
+# AFT
+
+```{r}
+library(flexsurv)
+
+ExpFit <- flexsurvreg(response ~ 1, dist="exponential", data=clinical_df)
+WeiFit <- flexsurvreg(response ~ 1, dist="weibull", data=clinical_df)
+GammaFit <- flexsurvreg(response ~ 1, dist="gamma", data=clinical_df)
+LNFit <- flexsurvreg(response ~ 1, dist="lnorm", data=clinical_df)
+GGammaFit <- flexsurvreg(response ~ 1, dist="gengamma", data=clinical_df)
+LLogFit <- flexsurvreg(response ~ 1, dist="llogis", data=clinical_df)
+```
+
+Weibull distribution provides a closer fit across the full range of
+follow up time. The log logistic model tends to overestimate model tends
+to overestimate survival in the upper tail. Weibull was selected based
+off this and AIC for the AFT
+
+```{r}
+# plot(ExpFit, conf.int = FALSE, ci = FALSE, mark.time = FALSE, 
+#      main = "Comparison of Exponential and K-M Survival Curves",
+#      xlab = "Time in Days",
+#      ylab = "Survival Probability",
+#      lty=2,
+#      lwd=2)
+# 
+# plot(WeiFit, conf.int = FALSE, ci = FALSE, mark.time = FALSE,
+#      main = "Comparison of Weibull and K-M Survival Curves",
+#      xlab = "Time in Days",
+#      ylab = "Survival Probability",
+#      lty=2,
+#      lwd=2)
+# 
+# plot(GammaFit, conf.int = FALSE, ci = FALSE, mark.time = FALSE,
+#      main = "Comparison of Gamma and K-M Survival Curves",
+#      xlab = "Time in Days",
+#      ylab = "Survival Probability",
+#      lty=2,
+#      lwd=2)
+# 
+# plot(LNFit, conf.int = FALSE, ci = FALSE, mark.time = FALSE, 
+#      main = "Comparison of Lognormal and K-M Survival Curves",
+#      xlab = "Time in Days",
+#      ylab = "Survival Probability",
+#      lty=2,
+#      lwd=2)
+# 
+# plot(GGammaFit, conf.int = FALSE, ci = FALSE, mark.time = FALSE, 
+#      main = "Comparison of Generalized Gamma and K-M Survival Curves",
+#      xlab = "Time in Days",
+#      ylab = "Survival Probability",
+#      lty=2,
+#      lwd=2)
+# 
+# plot(LLogFit, conf.int = FALSE, ci = FALSE, mark.time = FALSE, 
+#      main = "Comparison of Log-Logistic and K-M Survival Curves",
+#      xlab = "Time in Days",
+#      ylab = "Survival Probability",
+#      lty=2,
+#      lwd=2)
+```
+
+```{r}
+AIC(ExpFit, WeiFit, GammaFit, LNFit, GGammaFit, LLogFit)
+```
+
+## Weibull AFT
+
+```{r}
+weib_fit <- survreg(response ~ ethnicity + gender + age + grade + 
+                        prior_treatment + chemo + surgery + race2 +
+                        diagnosis2,
+                    dist = "weibull",
+                    data = clinical_df)
+summary(weib_fit)
+```
+
+Removes: - ethnicity - gender - chemo - race - diagnosis
+
+```{r, message=FALSE, warning=FALSE}
+library(MASS)
+final_weib_aft <- stepAIC(weib_fit, direction = "backward", trace=FALSE)
+summary(final_weib_aft)
+```
+
+## Trying quadratics or interactions
+
+No need for quadratics or interactions, drops AIC by 1.5, minimal
+improvement
+
+```{r}
+weib_aft2 <- survreg(response ~ age + I(age^2) + grade + prior_treatment +
+                         surgery,
+                     dist = "weibull",
+                     data = clinical_df)
+
+AIC(final_weib_aft, weib_aft2) # lowers AIC by 1
+
+
+weib_aft3 <- survreg(response ~ age + grade + prior_treatment + surgery +
+                         age:surgery,
+                     dist = "weibull",
+                     data = clinical_df)
+
+AIC(final_weib_aft, weib_aft3) # doesnt lower aic
+```
+
+## Assessing Model Fit
+
+Underestimates cumulative hazard
+
+```{r}
+final_aft_fit <- flexsurvreg(response ~ age + grade + prior_treatment + 
+                                 surgery,
+                             dist = "weibull",
+                             data = clinical_df)
+
+
+KMFit <- survfit(response ~ 1, data = clinical_df)
+plot(KMFit, 
+     fun = "cumhaz", 
+     conf.int = FALSE, 
+     main = "Comparing Weibull AFT and Kaplan Meier Cumulative Hazard",
+     xlab = "Time in Days",
+     ylab = "Cumulative Hazard")
+lines(final_aft_fit, type = "cumhaz", ci = FALSE)
+```
+
+## Checking Weibull Fit using Surival Curve
+
+captures over all shape of the KM curve but tends to overestimate surv
+probabilities, indicating lack of fit
+
+```{r}
+plot(final_aft_fit, type = "survival", conf.int = FALSE, ci = FALSE,
+     main = "Comparing Survival Curves for Non-parametric and Weibull Models",
+     xlab = "Time in Days", ylab = "Survival Probability")
+```
+
+## Cox-Snell Residuals
+
+Shows estimated cumulative hazard closel follows the 45 degree ref line
+over most of the residual range, indicating a good overall model fit
+deviations at larger residual values, expected due to a smaller number
+of observations and increased variability in the tail
+
+```{r}
+CSR <- residuals(final_aft_fit, type = "coxsnell")
+
+plot(survfit(Surv(CSR, clinical_df$event) ~ 1), fun = "cumhaz",
+     conf.int = FALSE, xlab = "Cox-Snell Residuals", 
+     ylab = "Nelson-Aalen Cumulative Hazard Estimate",
+     main = "Cox-Snell Cumulative Hazard Plot")
+abline(0,1)
+```
+
+```{r}
+clinical_df |> 
+    mutate(obs = row_number(),
+           CSR= CSR) |> 
+    arrange(desc(CSR)) |> 
+    dplyr::select(obs, CSR, case_id, everything()) |> 
+    head(10)
+```
+
+## LD Case Residuals
+
+no single observation appears to overly influence the model
+
+```{r}
+final_weib_fit <- survreg(response ~ age + grade + prior_treatment + 
+                              surgery,
+                          dist = "weibull",
+                          data = clinical_df)
+
+ldresids <- residuals(final_weib_fit, type = "ldcase") 
+
+clinical_df |> 
+    dplyr::select(time, event, age, grade, prior_treatment, surgery) |> 
+    cbind(ldresids) |> 
+    arrange(desc(ldresids)) |> 
+    head(n = 10)
+```
+
+# Cox PH
+
+```{r}
+PHfit_full <- coxph(response ~ ethnicity + gender + age + grade + 
+                        prior_treatment + chemo + surgery + race2 +
+                        diagnosis2,
+               ties = "breslow",
+               data = clinical_df)
+summary(PHfit_full)
+```
+
+## Backward Selection based on AIC
+
+```{r}
+PHfit_reduced <- stepAIC(PHfit_full, trace = FALSE)
+summary(PHfit_reduced)
+```
+
+## Comparing AFT Weibull to Cox PH
+
+| Col1                | Cox PH  | Weibull AFT |
+|---------------------|---------|-------------|
+| age                 | 0.0559  | 0.0553      |
+| grade G3            | 1.1393  | 1.1330      |
+| grade Unknown       | 2.8507  | 2.8723      |
+| prior_treatment Yes | -1.2639 | -1.3118     |
+| surgery             | 0.4925  | 0.5122      |
+
+```{r}
+final_aft_fit <- survreg(response ~ age + grade + prior_treatment + 
+                                 surgery,
+                             dist = "weibull",
+                             data = clinical_df)
+
+transformed_estimates = -final_aft_fit$coefficients/final_aft_fit$scale
+transformed_estimates
+```
+
+## Assessing Model Adequacy
+
+```{r}
+KM_by_sex <- survfit(Surv(time, event) ~ gender, conf.type = "log-log", 
+                     data = clinical_df)
+library(survminer)
+ggsurvplot(KM_by_sex, 
+           data = clinical_df,
+           conf.int = FALSE,
+           conf.int.style = "step",
+           title = "Kaplan Meier Survival Curves for LGG, by gender")
+```
+
+## Proportional Hazards Assumption
+
+Age violates PH assumption, overall model fails PH
+
+```{r}
+phcheck <- cox.zph(PHfit_reduced)
+phcheck
+```
+
+# Aalen's Non-parametric Additive Hazards Model
+
+Model Form:
+$h(t | X) = \beta_0(t) + \beta_1(t)X_1 + ... + \beta_p(t)X_p$
+
+Difference: effects are additive on the hazard, not multiplicative like
+Cox PH or time accelerating (AFT)
+
+Interpretations: Only doing these 3 because conditionally significant
+
+- age: Each one year increase in age is associated with an approximated
+  increase of 0.000237 in the hazard rate, holding all else constant.
+
+- Grade 3: Patients with Grade 3 tumors had an estimated increase of
+  0.002980 in hazard rate compared to patients with Grade 2 tumors,
+  holding all else constant
+
+- Surgery: Patients who had surgery had an estimated decrease in hazard
+  rate of 0.003260 compared to patients who did not have surgery,
+  holding all else constant
+
+```{r}
+AFit <- aareg(response ~ age + grade + prior_treatment + surgery, 
+              data = clinical_df)
+AFit
+```
+
+```{r}
+plot(AFit)
+```
